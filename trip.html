@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0B1220">
+<title>Safesteps - live trip</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:#0B1220; color:#F4F7FB; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif; line-height:1.5; }
+  .wrap { max-width:520px; margin:0 auto; padding:22px 18px 60px; }
+  .brand { display:flex; align-items:center; gap:8px; color:#3DDC97; font-weight:700; letter-spacing:.06em; font-size:12px; text-transform:uppercase; }
+  h1 { font-size:24px; margin:12px 0 2px; }
+  .sub { color:#9FB0C9; font-size:14px; }
+  .pill { display:inline-block; margin-top:14px; padding:7px 14px; border-radius:999px; font-size:13px; font-weight:700; background:#16233A; color:#9FB0C9; border:1px solid #23334E; }
+  .pill.ok { background:rgba(61,220,151,.14); color:#3DDC97; border-color:#2b6b53; }
+  .pill.warn { background:rgba(255,176,32,.14); color:#FFB020; border-color:#6b5324; }
+  .pill.bad { background:rgba(255,90,95,.16); color:#FF5A5F; border-color:#6e2c2f; }
+  .card { background:#16233A; border:1px solid #23334E; border-radius:18px; padding:16px 18px; margin-top:16px; }
+  .row { display:flex; justify-content:space-between; gap:12px; padding:7px 0; font-size:14px; }
+  .row span:first-child { color:#9FB0C9; }
+  .row span:last-child { text-align:right; font-weight:600; }
+  .alert { background:rgba(255,90,95,.12); border:1px solid #6e2c2f; border-radius:16px; padding:14px 16px; margin-top:16px; display:none; }
+  .alert.show { display:block; }
+  .alert b { color:#FF5A5F; }
+  .btn { display:block; width:100%; text-align:center; padding:15px; border-radius:16px; font-weight:700; font-size:16px; text-decoration:none; margin-top:12px; }
+  .call { background:#3DDC97; color:#06231A; }
+  .map { background:transparent; color:#F4F7FB; border:1px solid #23334E; }
+  .muted { color:#6B7C96; font-size:12px; margin-top:22px; }
+  .foot { color:#6B7C96; font-size:11px; margin-top:26px; text-align:center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand">Safesteps</div>
+  <h1 id="title">Live trip</h1>
+  <div class="sub" id="sub">Loading the trip...</div>
+  <div class="pill" id="pill">Connecting</div>
+
+  <div class="alert" id="alertBox">
+    <b id="alertTitle">Alert</b>
+    <div id="alertText"></div>
+  </div>
+
+  <div class="card">
+    <div class="row"><span>Going to</span><span id="dest">-</span></div>
+    <div class="row"><span>Route</span><span id="route">-</span></div>
+    <div class="row"><span>Expected arrival</span><span id="eta">-</span></div>
+    <div class="row"><span>Distance left</span><span id="left">-</span></div>
+    <div class="row"><span>Last update</span><span id="updated">-</span></div>
+  </div>
+
+  <a class="btn call" id="call" style="display:none" href="#">Call</a>
+  <a class="btn map" id="map" style="display:none" href="#">Open last position in Maps</a>
+
+  <div class="muted">
+    This page shows one trip. It updates about every 15 seconds while the trip runs and stops when the trip ends.
+    Alerts appear here and the page sounds an alarm if it is open. Nobody except people you send this link to can see it.
+  </div>
+  <div class="foot">Safesteps by Sachin Sawant</div>
+</div>
+
+<script>
+const DB = "https://safesteps-trips-default-rtdb.asia-southeast1.firebasedatabase.app";
+const id = new URLSearchParams(location.search).get("id") || "";
+const $ = (k) => document.getElementById(k);
+let lastStatus = "";
+let lastAlertAt = 0;
+let alarmTimer = null;
+
+function beep(times) {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    let t = ctx.currentTime;
+    for (let i = 0; i < times; i++) {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = "square";
+      o.frequency.value = 880;
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.exponentialRampToValueAtTime(0.35, t + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+      o.connect(g).connect(ctx.destination);
+      o.start(t); o.stop(t + 0.5);
+      t += 0.7;
+    }
+    if (navigator.vibrate) navigator.vibrate([400, 200, 400, 200, 600]);
+  } catch (e) { /* no audio in this browser */ }
+}
+
+function notify(title, body) {
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  try { new Notification(title, { body: body, tag: "safesteps" }); } catch (e) { }
+}
+
+function minsLeft(etaMs) {
+  if (!etaMs) return "-";
+  const d = Math.round((etaMs - Date.now()) / 60000);
+  if (d <= 0) return "due now";
+  return d < 60 ? d + " min" : Math.floor(d / 60) + " h " + (d % 60) + " min";
+}
+
+function clockOf(ms) {
+  if (!ms) return "-";
+  return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+function ago(ms) {
+  if (!ms) return "-";
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 60) return s + " s ago";
+  const m = Math.round(s / 60);
+  return m < 60 ? m + " min ago" : Math.round(m / 60) + " h ago";
+}
+
+function statusOf(t) {
+  if (!t) return { text: "No trip", cls: "" };
+  if (t.status === "alert" || t.alertType) {
+    return { text: "Alert", cls: "bad" };
+  }
+  if (t.status === "checkin") return { text: "Check-in due", cls: "warn" };
+  if (t.status === "completed") return { text: "Arrived", cls: "ok" };
+  if (t.status === "cancelled") return { text: "Trip ended", cls: "" };
+  if (t.distDest >= 0 && t.distDest < 1500) return { text: "Almost there", cls: "ok" };
+  return { text: "On the way", cls: "ok" };
+}
+
+function render(t) {
+  if (!t) {
+    $("title").textContent = "Trip not found";
+    $("sub").textContent = "This trip has ended, or the link is not right.";
+    $("pill").textContent = "No data";
+    $("pill").className = "pill";
+    return;
+  }
+  $("title").textContent = "Trip to " + (t.dest || "somewhere");
+  $("sub").textContent = (t.contactName ? "" : "") + "Updated by the traveller's phone.";
+  const st = statusOf(t);
+  $("pill").textContent = st.text;
+  $("pill").className = "pill " + st.cls;
+
+  $("dest").textContent = t.dest || "-";
+  $("route").textContent = t.route || "-";
+  $("eta").textContent = t.etaMs ? clockOf(t.etaMs) + " (" + minsLeft(t.etaMs) + ")" : "-";
+  $("left").textContent = t.distDest >= 0 ? (t.distDest < 950 ? Math.round(t.distDest) + " m" : (t.distDest / 1000).toFixed(1) + " km") : "-";
+  $("updated").textContent = ago(t.updated || t.locMs);
+
+  if (t.lat && t.lon) {
+    $("map").style.display = "block";
+    $("map").href = "https://maps.google.com/?q=" + t.lat + "," + t.lon;
+  }
+  if (t.call) {
+    $("call").style.display = "block";
+    $("call").textContent = "Call " + (t.contactName || "the traveller");
+    $("call").href = "tel:" + t.call.replace(/[^+0-9]/g, "");
+  }
+
+  const hasAlert = !!(t.alertType && t.alertMsg);
+  if (hasAlert) {
+    $("alertBox").className = "alert show";
+    $("alertTitle").textContent = "Alert: " + (t.alertType === "offroute" ? "off the route"
+      : t.alertType === "stopped" ? "stopped for 20 minutes"
+      : t.alertType === "late" ? "late" : "needs help");
+    $("alertText").textContent = t.alertMsg + " Last seen " + ago(t.locMs) + ".";
+    if (t.alertAt && t.alertAt !== lastAlertAt) {
+      lastAlertAt = t.alertAt;
+      beep(4);
+      notify("Safesteps alert", t.alertMsg);
+    }
+  } else {
+    $("alertBox").className = "alert";
+  }
+
+  if (st.text !== lastStatus) {
+    lastStatus = st.text;
+    if (st.cls === "bad") beep(3);
+  }
+}
+
+async function load() {
+  if (!id) { render(null); return; }
+  try {
+    const r = await fetch(DB + "/trips/" + encodeURIComponent(id) + ".json", { cache: "no-store" });
+    if (!r.ok) { render(null); return; }
+    const t = await r.json();
+    render(t);
+  } catch (e) {
+    $("pill").textContent = "No connection";
+    $("pill").className = "pill warn";
+  }
+}
+
+load();
+setInterval(load, 15000);
+setInterval(() => { const t = $("updated"); if (t.textContent !== "-") { } }, 1000);
+
+// Ask for notification permission on the first tap, so an alert can reach a closed tab.
+document.addEventListener("click", () => {
+  if ("Notification" in window && Notification.permission === "default") {
+    Notification.requestPermission();
+  }
+}, { once: true });
+</script>
+</body>
+</html>
